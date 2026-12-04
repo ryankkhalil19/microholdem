@@ -34,6 +34,8 @@ and so called off too light. `microholdem.headsup.callable_view` fixes that.
 pairs (same seed, seats swapped) with a fixed 600-sample Monte Carlo and seeded agents, so a run
 depends only on the seed and repeats exactly. `v1` is the adapter as first uploaded
 (`b5420dd`); `previous` is the version before the postflop change described below (`d6afb2b`).
+`This version` in this section and the next is `b3d84d7`; the three changes made after it are
+measured in [Short stacks first in, and calls that end the betting](#short-stacks-first-in-and-calls-that-end-the-betting).
 
 | Opponent | v1 (deployed) | Previous | This version | Matches each |
 |---|---:|---:|---:|---:|
@@ -161,6 +163,65 @@ False, which is the old behaviour, it won 50.4% of 2,000 matches (95% CI 48.2 to
 added, and its pool results moved within noise. The spot is rare, and most of the profile opponents
 fold all but the top 6% of hands to a shove, against which shoving everything is the best play. The change matters
 against opponents that call: there the old line loses the stack as an underdog, and this one does not.
+
+## Short stacks first in, and calls that end the betting
+
+Three changes made after `b3d84d7`, each from the bot's Season 17 matches.
+
+**Opening with 10 to 20 big blinds.** With 20 big blinds or fewer `MicroAgent` only shoves or folds
+first in, so the small blind folded 28% of its hands at 21 big blinds and 60% at 20. Over its 13
+heads-up matches on the platform the bot folded 56% of its buttons with 12 to 25 big blinds, where
+the season's eight leading bots folded 15%. With more than 10 big blinds `HeadsUpAgent` now shoves
+the hands the push/fold tables shove and raises the rest of its opening range to two big blinds. It
+folds 26 to 28% of hands from 10.5 to 20 big blinds; at 10 or fewer, and above 20, nothing changes.
+
+**Calling a re-raise.** A call that leaves a third of the stack in the pot was meant to be a shove
+or a fold, but the rule compared the call with the chips still behind. Against poker-ai-lab-v5,
+which re-raised 35% of the opens it faced, the bot opened to 500 with 7,091, called a re-raise to
+2,500 and folded the flop, then called 1,500 of 4,391 on its next button and folded the flop again.
+The rule now counts the chips already in. The shove needs 50% equity against the re-raising range,
+and less (40% at the least) against a seat that re-raises more often than the prior of 12%, because
+more of those re-raises fold to it.
+
+**A call that is all-in.** The extra equity asked for on the flop and turn, because more bets may
+follow, was also asked for when the call put one of the two stacks all-in. That call is now made on
+the price alone.
+
+Measured against `b3d84d7` as in the sections above: big blinds per 100 hands over 150 sessions
+(36,000 hands) per opponent on the same deals, with the standard error of the paired difference.
+
+| Opponent | `b3d84d7` | This version, difference |
+|---|---:|---:|
+| minraiser | 28.2 | +2.4 ± 0.8 |
+| barreler | 62.4 | +4.0 ± 1.0 |
+| station | 351.5 | +12.1 ± 1.1 |
+| regular | 92.2 | +4.0 ± 0.8 |
+| sticky | 134.8 | +6.2 ± 1.0 |
+| honest | 155.8 | +7.6 ± 0.8 |
+| bully | 130.9 | +5.5 ± 1.1 |
+| oracle | 184.2 | +7.7 ± 1.0 |
+| blitz | 174.3 | +9.2 ± 2.6 |
+| granite | 43.3 | +3.4 ± 0.4 |
+| jammer | 64.8 | +0.8 ± 0.5 |
+| sponge | 264.6 | +4.3 ± 0.9 |
+| All twelve | 140.6 | +5.6 ± 0.5 |
+
+Again the chips have not become matches. Head to head against `b3d84d7` it won 51.4% of 2,000
+matches (95% CI 49.2 to 53.6), and against the pool 80.1% of 12,000 (95% CI 79.4 to 80.8) where
+`b3d84d7` won 79.7%. The pool barely tests the two calling rules: its heaviest re-raiser re-raises
+19% of opens, and two of the season's top eight re-raised about half of them. Taken one at a time
+against eight opponents built from those leading bots' measured frequencies (one-off, not in this
+repository), the opening change was worth +2.6 ± 1.0 big blinds per 100 hands, the re-raise rule
++0.6 ± 0.6 and the all-in call +0.4 ± 0.3.
+
+Reproduce with the recipe above, taking `headsup.py` and `bot.py` from `b3d84d7` in place of
+`d6afb2b`:
+
+```bash
+python arena.py --a bot.py --base /tmp/prev/bot_prev.py --pool --chips 150
+python arena.py --a bot.py --b /tmp/prev/bot_prev.py --matches 2000
+python arena.py --a bot.py --pool --matches 1000
+```
 
 ## Differences from microholdem's own engine
 

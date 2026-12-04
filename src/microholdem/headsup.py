@@ -1,7 +1,7 @@
 """Heads-up agent with a per-opponent frequency model.
 
 :class:`HeadsUpAgent` plays two-seat tables; with more seats it defers to :class:`MicroAgent`.
-It keeps the parent's preflop opening and defending ranges and changes five things.
+It keeps the parent's preflop opening and defending ranges and changes six things.
 
 Pot odds use only the chips that can be won.
     :func:`callable_view` caps every bet at what the acting seat can match, so a shove that
@@ -17,6 +17,12 @@ A short stack answers an open by expected value.
     open and then shoves the whole stack, which shoves every hand. Here folding, calling and
     shoving are each valued in chips, the shove against how often this opponent has folded its
     open to one, and the best of the three is played (:meth:`HeadsUpAgent._facing_open_short`).
+
+A short stack opens small.
+    With 20 big blinds or fewer the parent's small blind only shoves or folds, which folds about
+    half its hands from 12 to 20 big blinds. Here, above 10 big blinds, the hands the solved
+    game shoves are still shoved and every other hand in the opening range raises to two big
+    blinds instead of folding (:meth:`HeadsUpAgent._open_short`).
 
 Postflop decisions read the opponent's range hand by hand.
     Every hand the opponent can hold is weighted by what it did this hand: a bet from a seat that
@@ -46,7 +52,7 @@ import numpy as np
 import numpy.typing as npt
 
 from . import _core
-from .agent import PUSHFOLD_MAX_BB, MicroAgent
+from .agent import OPEN_HU, PUSHFOLD_MAX_BB, MicroAgent
 from .cards import class_combos, class_index
 from .engine import CALL, CHECK, FOLD, Action, ActionKind, Observation, Street
 from .equity import Range
@@ -65,7 +71,12 @@ REALISATION_OOP = 0.76  # ... and out of position
 RERAISE_EQUITY = 0.60  # re-raise for value at this equity against the raiser's range
 JAM_OVERSIZE_BB = 16.0  # a preflop raise to at least this many big blinds is treated as a shove
 SHOVE_GAME_ROUNDS = 40  # rounds of fictitious play in HeadsUpAgent._shove_game
-COMMITTED = 0.33  # a seat with this share of its stack in the pot does not fold; a call this large is a shove or a fold
+COMMITTED = 0.33  # with this share of its stack in the pot a seat does not fold: a call reaching it is a shove or fold
+COMMIT_EQUITY = 0.50  # equity for that shove against a seat that re-raises as often as the prior says ...
+COMMIT_EQUITY_MIN = 0.40  # ... down to this against one that re-raises far more: more of its hands fold to the shove
+COMMIT_EQUITY_SLOPE = 0.25  # equity dropped per unit of re-raise frequency above the prior
+SHORT_OPEN_MIN_BB = 10.0  # at or below this the small blind only shoves or folds, as the parent does
+SHORT_OPEN_STRONG = 0.10  # the best share of hands raise small at any short depth: they want a call
 MARGIN_FLOP = 0.04  # extra equity needed to call a flop bet: more bets may follow
 MARGIN_TURN = 0.02
 MARGIN_STACK = 0.02  # extra equity needed to call half the stack or more
@@ -295,6 +306,8 @@ class HeadsUpAgent(MicroAgent):
             action = self._facing_reraise(obs)
         elif self._is_short_reply(obs):
             action = self._facing_open_short(obs)
+        elif self._is_short_open(obs):
+            action = self._open_short(obs)
         else:
             action = self._preflop(obs, t0)
         self.last_latency_ns = time.perf_counter_ns() - t0
@@ -334,10 +347,40 @@ class HeadsUpAgent(MicroAgent):
             # A raise that puts in a third of the stack leaves no room to fold: shove instead.
             return self._shove(obs) if action.amount - obs.bet >= COMMITTED * obs.stack else action
         if eq * (REALISATION_IP if on_button else REALISATION_OOP) >= need:
-            if obs.to_call >= COMMITTED * obs.stack:  # calling commits the stack: shove or fold
-                return self._shove(obs) if eq >= 0.5 else FOLD
+            # Commitment is measured on the stack the hand began with, chips already in included.
+            if obs.bet + obs.to_call >= COMMITTED * (obs.stack + obs.bet):  # calling commits the stack: shove or fold
+                often = fraction - OpponentModel.PRIORS["bb_3bet"][0]
+                bar = min(COMMIT_EQUITY, max(COMMIT_EQUITY_MIN, COMMIT_EQUITY - COMMIT_EQUITY_SLOPE * often))
+                return self._shove(obs) if eq >= bar else FOLD
             return CALL
         return FOLD
+
+    # ------------------------------------------------------------------
+    # preflop: first in from the small blind with a short stack
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _is_short_open(obs: Observation) -> bool:
+        """Preflop, small blind, nobody has raised, with more than 10 and at most 20 big blinds."""
+        raised = any(st == 0 and kind == _RAISE for st, _s, kind, _a in obs.history)
+        first_in = obs.to_call > 0 and obs.bet == obs.small_blind and not raised
+        bb = obs.big_blind
+        return first_in and obs.can_raise and SHORT_OPEN_MIN_BB * bb < obs.effective_stack <= PUSHFOLD_MAX_BB * bb
+
+    def _open_short(self, obs: Observation) -> Action:
+        """Shove what the solved game shoves; raise small with the rest of the opening range.
+
+        The parent folds every hand the shove-or-fold solution does not shove. Those hands are
+        too weak to shove 10 to 20 big blinds but not to raise two, so they open small, and the
+        strongest hands open small as well so that a small raise is not always a weak one.
+        """
+        cls = class_index(obs.hole[0], obs.hole[1])
+        rank = float(self.tb.rank_hu[cls])
+        small = self._clamp_raise(obs, max(2 * obs.big_blind, obs.min_raise_to))
+        if rank <= SHORT_OPEN_STRONG:
+            return small
+        if self.rng.random() < self.tb.pushfold_jam(obs.effective_stack / obs.big_blind, cls, 2):
+            return self._shove(obs)
+        return small if rank <= OPEN_HU else FOLD
 
     # ------------------------------------------------------------------
     # preflop: a raise we have not answered yet, with a short stack
@@ -577,6 +620,9 @@ class HeadsUpAgent(MicroAgent):
             return CHECK
 
         need = obs.to_call / (obs.pot + obs.to_call)
+        if obs.to_call >= obs.stack or obs.stacks[1 - obs.seat] == 0:
+            # One of the two stacks is all-in, so no bet can follow this call: the price alone decides.
+            return CALL if q >= need else FOLD
         if obs.can_raise and q >= VALUE_RAISE:
             action = self._raise_multiple(obs, 2.7)
             return self._shove(obs) if action.amount - obs.bet >= 0.45 * obs.stack else action

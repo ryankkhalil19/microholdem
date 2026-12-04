@@ -171,7 +171,10 @@ folds to a shove, postflop bets, raises and folds) and a count of how strong its
 updated once per finished hand. Pot odds are taken on the chips the agent
 can actually win (`callable_view` caps a covering shove at the callable part). A re-raise is answered by
 price: the re-raiser gets the top slice of hands matching how often it has re-raised, and the agent continues
-when equity times a position discount covers the pot odds. With 20 big blinds or fewer, a small open is
+when equity times a position discount covers the pot odds; a call that would leave a third of the stack it
+began the hand with in the pot becomes a shove or a fold. First in from the small blind with more than 10 and
+at most 20 big blinds, it shoves the hands the push/fold tables shove and opens the rest of its range to two
+big blinds, where the parent agent folds them. With 20 big blinds or fewer, a small open is
 answered by expected chips: folding, calling and shoving are each valued, the shove against how often the
 opener folds to one, which starts at the rate of a solved shove-or-not game for that stack and moves with
 each shove the opponent answers (the parent agent shoves every hand in that spot). Postflop, every hand the
