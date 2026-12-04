@@ -150,6 +150,31 @@ def test_calls_a_frequent_reraiser_wider() -> None:
     assert agent.act(obs("Kd 9s", **reraised)).kind == ActionKind.CALL
 
 
+def test_a_call_that_commits_the_stack_is_a_shove_or_a_fold() -> None:
+    # megaholdem v poker-ai-lab-v5, hand 55: it opened to 500 with 7,091 at 100/200, called a re-raise to 2,500
+    # and folded the flop. The 2,000 to call is under a third of the 6,591 behind; the 2,500 put in is over a
+    # third of the stack the hand began with.
+    reraised: dict[str, object] = dict(
+        pot=3_000, to_call=2_000, stacks=(6_591, 4_591), bets=(500, 2_500), min_raise_to=4_500, max_raise_to=7_091,
+        small_blind=100, big_blind=200, history=((0, 0, RAISE, 500), (0, 1, RAISE, 2_500)),
+    )  # fmt: skip
+    hands = ("As Ad", "9h 9s", "Ad Qc", "Ah 8s", "Kd Qc", "7h 7s", "5h 5s", "Qd Js", "Kd 9s", "Td 8s", "7d 2c")
+    fresh, seen = HeadsUpAgent(seed=1, samples=64), HeadsUpAgent(seed=1, samples=64)
+    for _ in range(11):  # as in that match: about every third open has been re-raised
+        seen.observe_hand([(0, 0, RAISE, 500), (0, 1, RAISE, 2_500), (0, 0, FOLD, 0)], 0, 0, 200, 7_000)
+        seen.observe_hand([(0, 0, RAISE, 500), (0, 1, FOLD, 0)], 0, 0, 200, 7_000)
+    for agent in (fresh, seen):
+        for hole in hands:
+            action = agent.act(obs(hole, **reraised))
+            assert action.kind != ActionKind.CALL
+            assert action.kind == ActionKind.FOLD or action.amount == 7_091
+    assert fresh.act(obs("9h 9s", **reraised)).kind == ActionKind.RAISE
+    assert fresh.act(obs("Ad Qc", **reraised)).kind == ActionKind.FOLD
+    # A seat that re-raises often folds more of those hands to a shove, so more hands shove against it.
+    assert seen.act(obs("Ad Qc", **reraised)).kind == ActionKind.RAISE
+    assert seen.act(obs("7d 2c", **reraised)).kind == ActionKind.FOLD
+
+
 def short_open(hole: str, stack_bb: float, open_to: int = 645, big_blind: int = 300) -> Observation:
     """Big blind with ``stack_bb`` big blinds against a button open to ``open_to``; the button covers."""
     stack = int(stack_bb * big_blind)
@@ -169,15 +194,24 @@ def short_open(hole: str, stack_bb: float, open_to: int = 645, big_blind: int = 
     )
 
 
-def reply_mix(agent: HeadsUpAgent, stack_bb: float) -> dict[ActionKind, float]:
-    """Share of the 1,326 starting hands the agent folds, calls and shoves in :func:`short_open`."""
+def starting_hands() -> list[tuple[str, float]]:
+    """One hand of each of the 169 classes with the share of the 1,326 starting hands it stands for."""
     ranks = "23456789TJQKA"
-    mix = dict.fromkeys((ActionKind.FOLD, ActionKind.CALL, ActionKind.RAISE), 0.0)
+    hands: list[tuple[str, float]] = []
     for i, high in enumerate(ranks):
         for low in ranks[: i + 1]:
-            hands = [(f"{high}h {low}d", 6)] if high == low else [(f"{high}s {low}s", 4), (f"{high}h {low}d", 12)]
-            for hole, combos in hands:
-                mix[agent.act(short_open(hole, stack_bb)).kind] += combos / 1326
+            if high == low:
+                hands.append((f"{high}h {low}d", 6 / 1326))
+            else:
+                hands += [(f"{high}s {low}s", 4 / 1326), (f"{high}h {low}d", 12 / 1326)]
+    return hands
+
+
+def reply_mix(agent: HeadsUpAgent, stack_bb: float) -> dict[ActionKind, float]:
+    """Share of the 1,326 starting hands the agent folds, calls and shoves in :func:`short_open`."""
+    mix = dict.fromkeys((ActionKind.FOLD, ActionKind.CALL, ActionKind.RAISE), 0.0)
+    for hole, share in starting_hands():
+        mix[agent.act(short_open(hole, stack_bb)).kind] += share
     return mix
 
 
@@ -237,6 +271,57 @@ def test_short_reply_leaves_other_spots_to_the_parent() -> None:
     assert not HeadsUpAgent._is_short_reply(short_open("9d 7c", 21))  # above the push-or-fold depth
     assert not HeadsUpAgent._is_short_reply(replace(short_open("9d 7c", 19), stacks=(0, 5_400)))  # the button is all-in
     assert not HeadsUpAgent._is_short_reply(obs("9d 7c", stacks=(1_950, 1_900)))  # small blind, nobody has raised
+
+
+def small_blind(hole: str, stack_bb: float) -> Observation:
+    """Small blind, first to act, with both stacks ``stack_bb`` big blinds deep at 50/100."""
+    total = int(stack_bb * 100)
+    return obs(hole, stacks=(total - 50, total - 100), max_raise_to=total)
+
+
+def open_mix(agent: MicroAgent, stack_bb: float) -> dict[str, float]:
+    """Share of the 1,326 starting hands folded, raised and shoved in :func:`small_blind`."""
+    mix = {"fold": 0.0, "raise": 0.0, "shove": 0.0}
+    for hole, share in starting_hands():
+        o = small_blind(hole, stack_bb)
+        action = agent.act(o)
+        assert action.kind in (ActionKind.FOLD, ActionKind.RAISE)  # the agent does not limp
+        shoved = action.amount == o.max_raise_to
+        mix["fold" if action.kind == ActionKind.FOLD else "shove" if shoved else "raise"] += share
+    return mix
+
+
+def test_a_short_stack_opens_small_instead_of_folding() -> None:
+    # Season 17: megaholdem folded 56% of its buttons with 12 to 25 big blinds; the top eight folded 15%.
+    parent, agent = MicroAgent(seed=1, samples=64), HeadsUpAgent(seed=1, samples=64)
+    assert parent.act(small_blind("Qs 2s", 15)).kind == ActionKind.FOLD  # not a shove, so the parent folds it
+    small = agent.act(small_blind("Qs 2s", 15))
+    assert small.kind == ActionKind.RAISE and small.amount == 200
+    assert agent.act(small_blind("As Ad", 15)).amount == 200  # the best hands want a call
+    assert agent.act(small_blind("Ah 5d", 15)).amount == 1_500  # a hand the solved game shoves is still shoved
+    assert agent.act(small_blind("7d 2c", 15)).kind == ActionKind.FOLD  # outside the opening range
+
+
+@pytest.mark.parametrize("stack_bb", [11, 15, 20])
+def test_short_open_plays_as_many_hands_as_a_deep_one(stack_bb: int) -> None:
+    mix = open_mix(HeadsUpAgent(seed=1, samples=64), stack_bb)
+    assert mix["fold"] <= 0.30 < 0.40 <= open_mix(MicroAgent(seed=1, samples=64), stack_bb)["fold"]
+    assert mix["raise"] >= 0.25 and mix["shove"] >= 0.25
+
+
+@pytest.mark.parametrize("stack_bb", [8, 10, 21, 40])
+def test_short_open_leaves_other_depths_to_the_parent(stack_bb: int) -> None:
+    assert not HeadsUpAgent._is_short_open(small_blind("9d 7c", stack_bb))
+    assert open_mix(HeadsUpAgent(seed=1, samples=64), stack_bb) == open_mix(MicroAgent(seed=1, samples=64), stack_bb)
+
+
+def test_short_open_is_only_the_first_raise_from_the_small_blind() -> None:
+    assert HeadsUpAgent._is_short_open(small_blind("9d 7c", 20))
+    assert HeadsUpAgent._is_short_open(small_blind("9d 7c", 10.5))
+    assert not HeadsUpAgent._is_short_open(short_open("9d 7c", 15))  # the button has raised: a reply, not an open
+    limped = obs("9d 7c", seat=1, to_call=0, pot=200, bets=(100, 100), stacks=(1_400, 1_400))
+    limped = replace(limped, history=((0, 0, CALL, 50),))
+    assert not HeadsUpAgent._is_short_open(limped)  # the big blind's option after a limp
 
 
 def flop(history: tuple[tuple[int, int, int, int], ...], street: int = 1, hole: str = "Ah 8s") -> Observation:
@@ -345,6 +430,27 @@ def test_a_showdown_counts_each_bet_by_the_strength_of_the_hand_that_made_it() -
     assert agent.model.shown["bet"][0] == 2.0
     agent.observe_hand(line, 0, 0, 100, 10_000)  # no cards shown: frequencies only
     assert sum(agent.model.shown["bet"]) == 4.0 and agent.model.hands == 3
+
+
+def test_a_call_that_ends_the_betting_needs_only_the_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    # megaholdem v poker-ai-lab-v5, hand 55: a flop shove for the rest of its stack was folded with hands
+    # that had the price, because the margin for bets still to come was added to a call nothing can follow.
+    agent = HeadsUpAgent(seed=1, samples=64)
+    bet = flop(((1, 1, RAISE, 2_000),))  # the big blind bets 2,000 into 500: 44% needed
+    shove = replace(bet, pot=2_500, to_call=2_000, bets=(0, 2_000), stacks=(9_750, 0), can_raise=False,
+                    min_raise_to=0, max_raise_to=0)  # fmt: skip
+    behind = replace(bet, pot=2_500, to_call=2_000, bets=(0, 2_000), stacks=(9_750, 3_000), min_raise_to=4_000)
+    # ... and a bet of 3,000 that covers our 1,500: 1,500 to win 2,000, 43% needed
+    covered = replace(bet, pot=3_500, to_call=1_500, bets=(0, 3_000), stacks=(1_500, 4_000), can_raise=False,
+                      min_raise_to=0, max_raise_to=0)  # fmt: skip
+
+    monkeypatch.setattr(agent, "_equity", lambda *_a, **_k: 0.46)
+    assert agent.act(shove).kind == ActionKind.CALL
+    assert agent.act(covered).kind == ActionKind.CALL
+    assert agent.act(behind).kind == ActionKind.FOLD  # more bets can follow: the flop margin still applies
+    monkeypatch.setattr(agent, "_equity", lambda *_a, **_k: 0.42)
+    assert agent.act(shove).kind == ActionKind.FOLD
+    assert agent.act(covered).kind == ActionKind.FOLD
 
 
 @pytest.mark.parametrize("opponent", ["oracle", "blitz", "sponge", "jammer"])
