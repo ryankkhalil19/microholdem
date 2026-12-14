@@ -1,5 +1,6 @@
 from dataclasses import replace
 
+import numpy as np
 import pytest
 
 from microholdem import _core
@@ -348,8 +349,33 @@ def test_reading_starts_from_the_preflop_range_less_the_cards_in_view() -> None:
     assert all(not seen & {int(a), int(b)} for a, b in agent._hands[read.hands])
     assert (read.weights > 0.0).all() and read.marks == []
     lo, hi = agent._villain_slice(o.history, o.seat, o.button)
-    weights = agent._slice(lo, hi)[1]
-    assert set(agent._hand_class[read.hands].tolist()) <= set(weights.nonzero()[0].tolist())
+    inside = agent._slice(lo, hi)[1][agent._hand_class[read.hands]] > 0.0
+    assert inside.any() and not inside.all()
+    # A hand outside the range it was given stays possible.
+    assert max(read.weights[inside].tolist()) == 1.0
+    assert (read.weights[~inside] > 0.0).all() and (read.weights[~inside] <= 0.05).all()
+
+
+def test_hands_outside_the_range_keep_a_small_weight() -> None:
+    # At one weight per hand, the hands outside a range of 5% of hands were half of it: tens on
+    # seven-four-deuce read 44% against a flop bet in a pot the opponent had raised twice before the flop.
+    agent = HeadsUpAgent(seed=1, samples=64)
+    hole, board = parse_cards("Th Td"), parse_cards("7c 4s 2d")
+    rank = agent.tb.rank_hu[agent._hand_class]
+    for lo, hi in ((0.0, 0.05), (0.0, 0.10), (0.0, 0.70), (0.70, 0.80), (0.10, 0.60)):
+        agent._villain_slice = lambda *_a, lo=lo, hi=hi: (lo, hi)  # type: ignore[method-assign]
+        read = agent._reading((), 0, 1, (hole[0], hole[1]), board)
+        inside = agent._slice(lo, hi)[1][agent._hand_class[read.hands]] > 0.0
+        weaker = ~inside & (rank[read.hands] > hi)
+        stronger = ~inside & (rank[read.hands] < lo)
+        # A hand outside the range keeps a twentieth of the weight of a hand inside it, and the hands
+        # weaker than the range are held to a twentieth of the range between them.
+        assert 0.0 < read.weights[weaker].sum() < 0.06 * read.weights[inside].sum()
+        assert (read.weights[weaker] <= 0.05).all()
+        assert (read.weights[weaker] == 0.05).all() == (hi - lo >= 1.0 - hi)
+        # A hand stronger than the range limped or called where it would be expected to raise.
+        assert stronger.any() == (lo > 0.0)
+        assert (read.weights[stronger] == 0.05).all()
 
 
 def test_each_bet_makes_the_range_stronger() -> None:
@@ -467,3 +493,141 @@ def test_new_opponent_resets_the_model() -> None:
     assert agent.model.hands == 1
     agent.new_opponent()
     assert agent.model.hands == 0
+
+
+# ----------------------------------------------------------------------------
+# Season 18: the big blind's reply to a raise above 20 big blinds
+# ----------------------------------------------------------------------------
+def deep_open(hole: str, open_to: int = 200, stack: int = 10_000) -> Observation:
+    """Big blind at 50/100 with ``stack`` chips against a button open to ``open_to``."""
+    return obs(
+        hole,
+        seat=1,
+        button=0,
+        pot=open_to + 100,
+        to_call=open_to - 100,
+        min_raise_to=2 * open_to - 100,
+        max_raise_to=stack,
+        stacks=(stack - open_to, stack - 100),
+        bets=(open_to, 100),
+        history=((0, 0, RAISE, open_to),),
+    )
+
+
+def defend_mix(agent: MicroAgent, open_to: int, stack: int = 10_000) -> dict[ActionKind, float]:
+    """Share of the 1,326 starting hands folded, called and re-raised in :func:`deep_open`."""
+    mix = dict.fromkeys((ActionKind.FOLD, ActionKind.CALL, ActionKind.RAISE), 0.0)
+    for hole, share in starting_hands():
+        mix[agent.act(deep_open(hole, open_to, stack)).kind] += share
+    return mix
+
+
+def test_the_big_blind_defends_a_small_raise_by_its_price() -> None:
+    # Season 18: megaholdem2 folded 51% of its big blinds to raises of 2.2 big blinds or less above 20 big
+    # blinds deep (143 hands), the same share it folds to any size. A minimum raise asks for 25% equity.
+    parent, agent = MicroAgent(seed=1, samples=64), HeadsUpAgent(seed=1, samples=64)
+    assert defend_mix(parent, 200)[ActionKind.FOLD] > 0.40  # the parent folds 45% of hands to any size
+    by_size = [defend_mix(agent, open_to)[ActionKind.FOLD] for open_to in (200, 220, 250, 300, 400)]
+    assert by_size == sorted(by_size)  # the worse the price, the more it folds
+    assert by_size[0] <= 0.15
+    assert 0.30 <= by_size[2] <= 0.45
+    assert by_size[4] >= 0.55
+    assert agent.act(deep_open("Td 6c", 200)).kind == ActionKind.CALL
+    assert agent.act(deep_open("7d 2c", 200)).kind == ActionKind.FOLD
+    assert agent.act(deep_open("Td 6c", 400)).kind == ActionKind.FOLD
+    # The best hands still re-raise, as the parent has them do.
+    assert agent.act(deep_open("As Ad", 200)) == parent.act(deep_open("As Ad", 200))
+    assert defend_mix(agent, 200)[ActionKind.RAISE] == pytest.approx(defend_mix(parent, 200)[ActionKind.RAISE])
+
+
+def test_the_big_blind_folds_more_to_a_seat_that_seldom_raises() -> None:
+    agent, tight = HeadsUpAgent(seed=1, samples=64), HeadsUpAgent(seed=1, samples=64)
+    for i in range(40):  # the button limps four hands in five and raises the fifth
+        first = (0, 0, RAISE, 250) if i % 5 == 0 else (0, 0, CALL, 50)
+        tight.observe_hand([first, (0, 1, FOLD if i % 5 == 0 else CHECK, 0)], 1, 0, 100, 10_000)
+    assert tight.model.rate("sb_open") < 0.35
+    assert defend_mix(tight, 250)[ActionKind.FOLD] > defend_mix(agent, 250)[ActionKind.FOLD] + 0.15
+    assert agent.act(deep_open("Jd 8c", 250)).kind == ActionKind.CALL
+    assert tight.act(deep_open("Jd 8c", 250)).kind == ActionKind.FOLD
+
+
+def test_deep_reply_leaves_other_spots_to_the_rules_they_had() -> None:
+    assert HeadsUpAgent._is_deep_reply(deep_open("9d 7c", 250))
+    assert not HeadsUpAgent._is_deep_reply(short_open("9d 7c", 20))  # the short-stack reply
+    assert not HeadsUpAgent._is_deep_reply(obs("9d 7c"))  # small blind, first in
+    shove = replace(deep_open("9d 7c", 10_000), stacks=(0, 9_900), to_call=9_900)
+    assert not HeadsUpAgent._is_deep_reply(shove)
+    limp_raise = replace(deep_open("9d 7c", 400), history=((0, 0, CALL, 50), (0, 1, RAISE, 300), (0, 0, RAISE, 900)))
+    assert not HeadsUpAgent._is_deep_reply(limp_raise)  # our raise was re-raised
+    # A raise large enough to count as a shove is left to the parent, which re-raises its best hands or folds.
+    big = deep_open("Td 6c", 1_600)
+    assert not HeadsUpAgent._is_deep_reply(big)
+    assert HeadsUpAgent(seed=1, samples=64).act(big) == MicroAgent(seed=1, samples=64).act(big)
+
+
+# ----------------------------------------------------------------------------
+# Season 18: raises that answer raises
+# ----------------------------------------------------------------------------
+MERCURY = ((0, 0, CALL, 50), (0, 1, CHECK, 0), (1, 1, RAISE, 124), (1, 0, RAISE, 334))
+
+
+def limped_flop(hole: str, history: tuple[tuple[int, int, int, int], ...], **kw: object) -> Observation:
+    """Big blind on a jack-seven-deuce flop after the button limped; ``history`` is the whole hand so far."""
+    board = tuple(parse_cards("Jd 2s 7h"))
+    return obs(hole, seat=1, button=0, street=1, board=board, history=history, **kw)
+
+
+def test_tied_hands_do_not_stop_a_second_raise_from_narrowing_the_range() -> None:
+    # After one raise the best hands left often tie; they stood below the line for "always raises" as a
+    # group, so a second and a third raise scaled every hand alike and changed nothing.
+    agent = HeadsUpAgent(seed=1, samples=64)
+    lines = [MERCURY, (*MERCURY, (1, 1, RAISE, 901), (1, 0, RAISE, 1_499))]
+    lines.append((*lines[1], (1, 1, RAISE, 4_047), (1, 0, RAISE, 6_595)))
+    equity = [equity_against_reading(agent, limped_flop("9h 7s", line)) for line in lines]
+    assert equity[0] > equity[1] + 0.05 and equity[1] > equity[2] + 0.05
+    share = []  # of the range held by its best tenth, as it stood before any raise
+    for line in lines:
+        read = agent._reading(line, 1, 0, parse_cards("9h 7s"), parse_cards("Jd 2s 7h"))
+        cards = np.asarray([[*agent._hands[row], *parse_cards("Jd 2s 7h")] for row in read.hands], dtype=np.int32)
+        strength = _core.evaluate_batch(cards)
+        best = strength >= np.sort(strength)[-len(strength) // 10]
+        share.append(float(read.weights[best].sum() / read.weights.sum()))
+    assert share[0] < share[1] < share[2]
+
+
+def test_a_limp_can_hide_a_strong_hand() -> None:
+    # MercuryRetrograde limped king-jack. The limp was read as hands ranked 70% to 82% and nothing else,
+    # so no jack better than jack-four was possible and no number of raises could put one there.
+    agent = HeadsUpAgent(seed=1, samples=64)
+    hole, board = parse_cards("9h 7s"), parse_cards("Jd 2s 7h")
+    read = agent._reading(MERCURY[:2], 1, 0, hole, board)
+    weight = dict(zip((tuple(sorted(agent._hands[row])) for row in read.hands), read.weights, strict=True))
+    king_jack = weight[tuple(sorted(parse_cards("Kh Js")))]
+    limp = max(weight.values())
+    assert 0.0 < king_jack < 0.25 * limp
+    raised = agent._reading(MERCURY, 1, 0, hole, board)
+    after = dict(zip((tuple(sorted(agent._hands[row])) for row in raised.hands), raised.weights, strict=True))
+    assert after[tuple(sorted(parse_cards("Kh Js")))] / max(after.values()) > king_jack / limp
+
+
+def test_middle_pair_does_not_answer_a_raise_with_a_raise() -> None:
+    # megaholdem2 v MercuryRetrograde, 10 December, hand 1: nine-seven in the big blind of a limped pot led
+    # 124 on jack-seven-deuce, was raised to 334, and raised three more times until 10,000 chips were in with
+    # 20% equity against king-jack. Its equity against the range it read was 76% after every raise.
+    twice = (*MERCURY, (1, 1, RAISE, 901), (1, 0, RAISE, 1_499))
+    thrice = (*twice, (1, 1, RAISE, 4_047), (1, 0, RAISE, 6_595))
+    first = limped_flop("9h 7s", MERCURY, pot=658, to_call=210, stacks=(9_566, 9_776), bets=(334, 124),
+                        min_raise_to=544, max_raise_to=9_900)  # fmt: skip
+    second = limped_flop("9h 7s", twice, pot=2_600, to_call=598, stacks=(8_401, 8_999), bets=(1_499, 901),
+                         min_raise_to=2_097, max_raise_to=9_900)  # fmt: skip
+    third = limped_flop("9h 7s", thrice, pot=10_842, to_call=2_548, stacks=(3_305, 5_853), bets=(6_595, 4_047),
+                        min_raise_to=9_143, max_raise_to=9_900)  # fmt: skip
+    sevens = parse_cards("7c 7d")
+    for seed in range(8):
+        agent = HeadsUpAgent(seed=seed, samples=2_000)
+        assert agent.act(first).kind == ActionKind.CALL
+        assert agent.act(second).kind != ActionKind.RAISE
+        assert agent.act(third).kind == ActionKind.FOLD
+        # A set of sevens is still raised, and raised again.
+        assert agent.act(replace(first, hole=(sevens[0], sevens[1]))).kind == ActionKind.RAISE
+        assert agent.act(replace(second, hole=(sevens[0], sevens[1]))).kind == ActionKind.RAISE

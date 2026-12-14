@@ -9,7 +9,8 @@ by microholdem's engine at 2 to 6 seats, including short stacks and all-ins.
 
 The agent is `microholdem.headsup.HeadsUpAgent`: at two-seat tables it keeps a model of the opponent,
 fed from the actions in every `round_result` and from the cards shown at showdown, and at larger
-tables it plays as `MicroAgent`.
+tables it plays as `MicroAgent` with the four changes described under
+[six seats](#the-big-blinds-price-raises-that-answer-raises-and-six-seats).
 
 ## Match format and what the first version got wrong
 
@@ -221,6 +222,146 @@ Reproduce with the recipe above, taking `headsup.py` and `bot.py` from `b3d84d7`
 python arena.py --a bot.py --base /tmp/prev/bot_prev.py --pool --chips 150
 python arena.py --a bot.py --b /tmp/prev/bot_prev.py --matches 2000
 python arena.py --a bot.py --pool --matches 1000
+```
+
+## The big blind's price, raises that answer raises, and six seats
+
+Six changes made after `31a39a3`, each from megaholdem2's 37 heads-up matches and 13 six-handed
+tables up to the end of Season 18. `MicroAgent` is unchanged; all six are in `HeadsUpAgent`.
+
+**The big blind above 20 big blinds.** `MicroAgent` re-raises its best 12% of hands and calls the
+next 43% whatever the raise costs. megaholdem2 folded 52% of its big blinds to raises of 2.2 big
+blinds or less (150 hands) and 46% to larger ones up to 2.7 (239 hands); a minimum raise asks for
+25% equity. The re-raises are kept. Every other hand now calls when its equity against the share of
+hands this opponent has opened, times 0.76 for playing out of position, covers the pot odds.
+Against a seat that opens 70% of its buttons the rule folds 8% of hands to a minimum raise, 24% to
+2.2 big blinds, 39% to 2.5 and 51% to 3; against a seat that opens 30% it folds 29% and 70% to the
+first and third of those.
+
+**Raises that answer raises.** Against MercuryRetrograde, nine-seven in the big blind of a limped
+pot bet 124 on jack-seven-deuce, was raised, and raised three more times until both stacks were in
+with 20% equity against king-jack. Its equity against the range it read was 76% after every raise.
+Two defects made that reading:
+
+- Hands that tie were judged together at the middle of their tie. After one raise the best hands
+  left are often one large tie, which then stood below the line for "raises every time", so a second
+  and a third raise scaled every hand by the same factor and changed nothing. A tie that crosses the
+  line now counts for the part above it; the same holds for the hands dropped when the opponent
+  calls a bet.
+- A limp was read as hands ranked 70% to 82% and nothing else, so king-jack was not a hand the
+  opponent could hold. A hand outside the range read from the preflop line now keeps a twentieth of
+  the weight of a hand inside it, and a raise brings the strong ones back. The hands weaker than
+  the range are also held to a twentieth of it between them: at a twentieth each they would be
+  half of a range of the best 5% of hands.
+
+On that hand the equity read is now 82% before the raise, 45% after one, 19% after two and 6% after
+three: a call, then folds. Replayed over megaholdem2's 1,196 decisions in hands that reached a
+showdown, the new version decides 18 of them differently.
+
+Measured against `31a39a3` as in the sections above: big blinds per 100 hands over 240 sessions
+(57,600 hands) per opponent on the same deals, with the standard error of the paired difference.
+
+| Opponent | `31a39a3` | Big blind's price alone | Both changes |
+|---|---:|---:|---:|
+| minraiser | 28.3 | +2.7 ± 2.6 | +2.2 ± 2.5 |
+| barreler | 65.8 | +5.0 ± 2.3 | +9.1 ± 2.6 |
+| station | 361.1 | 0.0 | +5.4 ± 2.5 |
+| regular | 92.0 | -1.9 ± 1.9 | +4.4 ± 2.4 |
+| sticky | 135.9 | +13.8 ± 2.7 | +16.8 ± 2.9 |
+| honest | 157.3 | +14.4 ± 2.0 | +16.6 ± 2.2 |
+| bully | 127.5 | +8.5 ± 3.6 | +11.0 ± 3.6 |
+| oracle | 186.6 | -0.5 ± 0.8 | +0.3 ± 2.4 |
+| blitz | 184.9 | -5.5 ± 4.8 | -17.2 ± 6.2 |
+| granite | 47.2 | -0.4 ± 0.5 | +1.2 ± 0.9 |
+| jammer | 59.6 | -1.0 ± 1.0 | +0.1 ± 1.5 |
+| sponge | 265.2 | 0.0 | +3.8 ± 1.4 |
+| All twelve | 142.6 | +2.9 ± 0.7 | +4.5 ± 0.9 |
+
+What this does and does not show. Head to head against `31a39a3` this version won 51.7% of 4,000
+matches (95% CI 50.2 to 53.2) and lost 0.6 ± 0.9 big blinds per 100 hands over 600 sessions: no
+edge that the two measures agree on. That is expected rather than reassuring. `31a39a3` opens to
+2.5 big blinds, where the old and the new big blind fold about as often, and it does not raise a
+raise without a strong hand, so it tests neither change. The gain is against seats that raise small
+or limp, which the pool has and which megaholdem2 met: 150 of the 399 raises it faced above 20 big
+blinds were of 2.2 big blinds or less.
+
+The new reading loses to one kind of opponent. blitz raises two times in three whatever has gone
+before, so its second and third raises say little about its hand, and against it this version
+wins 17.2 ± 6.2 big blinds per 100 hands fewer than `31a39a3` did (168 where that won 185). The
+reading takes a raise over a raise as strength until that seat's raises have been shown down, and
+a session of 120 hands shows it few of them.
+
+Two constants were tried either side of their value on 160 sessions. With the big blind's discount
+at 0.70 the result was 1.8 ± 0.8 big blinds per 100 hands lower and at 0.82 it was 3.9 ± 0.9
+higher. Opponents that bet on their equity against a random hand reward every extra call, so the
+pool cannot set this number; 0.76 is the discount the agent already used out of position, and it
+gives folding rates close to a solved game's. The weight of a hand outside the range was tried at
+0.02 and at 0.10, before the weaker hands were held to a twentieth of the range: -0.2 ± 0.9 and
++0.9 ± 0.8. Holding them to it costs 0.8 ± 0.4 against the pool, 6.4 ± 3.5 of that against blitz.
+It is kept because without it tens on a seven-high flop read 44% against a bet in a pot the
+opponent raised twice before the flop, where the range itself gives 27%.
+
+**Six seats.** Chipzen's six-handed sit-and-go pays the winner only and gives the bot no payout
+structure, so `MicroAgent` plays it for chips. Four of its rules change there:
+
+- *First in with 10 to 20 big blinds.* `MicroAgent` shoves what the shove-or-fold solution shoves
+  and folds the rest: 86% of hands with three seats behind at 20 big blinds. megaholdem2 shoved
+  ace-ten suited for 19.8 big blinds into aces and ace-four suited for 19.4 into queens. The seat's
+  opening range now raises to two big blinds. From 10 to 15 big blinds the solved shoves are still
+  shoved; above 15, with two or more seats still to act, they raise small as well.
+- *A re-raise that is not all-in, with 20 big blinds or fewer.* `MicroAgent` takes the price of
+  calling the re-raise and then shoves. It never opened small at that depth, so the rule was seldom
+  reached; after a raise to two big blinds that is re-raised to four, it shoves every hand that
+  opened. The shove now needs the equity a called shove pays for, 44% in that spot against the
+  best tenth of hands: eights and better, ace-king, ace-queen and ace-jack suited. A hand without
+  it calls when the call has its own price, with the discount for playing the hand out, and folds
+  when it has not or when the call would put a third of the stack in the pot. In that spot the
+  opening range shoves 23% and calls the rest against a re-raise to four big blinds, folds 27%
+  against one to six, and against one to eight, which commits the stack, shoves 23% and folds 77%.
+- *A shove over a raise and a re-raise.* Every shove that followed a raise was given the best tenth
+  of hands, so ace-queen offsuit called a cold shove over its own open and a re-raise with the
+  re-raiser still to act. That shove is now given the best 4%, and each seat that can still call
+  adds two points to the equity needed. A shove that answers the agent's own re-raise is not such
+  a shove and is called as before.
+- *No raise on the river as a bluff.* The river strategy raised a bet with ace high about one time
+  in eight in the spot where megaholdem2 put 6,860 in against a straight. When it picks a raise
+  with less than half the equity, the decision is now made on the price.
+
+Measured in a one-off benchmark (not in this repository): six seats, 10,000 chips, this format's
+blind schedule, first place only, the same seat on the same seeds for both versions, 6,000 tables
+per field.
+
+| The other five seats | `31a39a3` wins | This version, difference in points |
+|---|---:|---:|
+| five copies of `31a39a3` | 16.7% | -1.1 ± 0.5 |
+| two copies, granite, oracle, jammer | 25.4% | +0.2 ± 0.5 |
+| one copy, blitz, sponge, oracle, jammer | 31.4% | +0.6 ± 0.3 |
+| five seats that answer a small open as the platform's field did | 18.3% | +1.2 ± 0.4 |
+| three such seats, granite, oracle | 24.0% | +1.7 ± 0.4 |
+
+The result depends on how the table answers a small open. `31a39a3` re-shoves most hands over one
+with 20 big blinds or fewer, and against five copies of it the small open costs about a point: the
+other three changes alone were -0.2 ± 0.2 there. The platform's field does not answer that way. In
+the 13 replays, a seat behind a small open at 10 to 20 big blinds folded 74% of the time, called
+21% and re-raised or shoved 5% (112 answers), and the field itself opened small 69 times and shoved
+18 at that depth. megaholdem2 was the exception: it re-shoved 6 of the 12 small opens it faced. In
+the last two rows the other seats play this version but answer a small open at the field's
+frequencies; there the small open alone is worth +1.4 ± 0.4 and +1.7 ± 0.4 points. A table of
+seats that re-shove wide is the case where this change loses. Few seats in these fields re-raise
+without shoving at that depth, so the rule for a re-raise rests on its test and its arithmetic
+more than on this table.
+
+megaholdem2's own re-shoves over small opens were left alone: 13 of them at 20 big blinds or fewer
+won 9 pots uncontested and lost 0.3 big blinds in all.
+
+Reproduce the first and last columns of the heads-up table with the recipe above, taking
+`headsup.py` and `bot.py` from `31a39a3` in place of `d6afb2b`. The middle column came from a
+one-off copy of this version with the big blind's rule and nothing else:
+
+```bash
+python arena.py --a bot.py --base /tmp/prev/bot_prev.py --pool --chips 240
+python arena.py --a bot.py --b /tmp/prev/bot_prev.py --matches 4000
+python arena.py --a bot.py --b /tmp/prev/bot_prev.py --chips 600
 ```
 
 ## Differences from microholdem's own engine

@@ -1,7 +1,8 @@
 """Heads-up agent with a per-opponent frequency model.
 
-:class:`HeadsUpAgent` plays two-seat tables; with more seats it defers to :class:`MicroAgent`.
-It keeps the parent's preflop opening and defending ranges and changes six things.
+:class:`HeadsUpAgent` plays two-seat tables. With more seats it plays as :class:`MicroAgent` does,
+with the four changes listed last. At two seats it keeps the parent's preflop opening ranges and
+changes seven things.
 
 Pot odds use only the chips that can be won.
     :func:`callable_view` caps every bet at what the acting seat can match, so a shove that
@@ -17,6 +18,12 @@ A short stack answers an open by expected value.
     open and then shoves the whole stack, which shoves every hand. Here folding, calling and
     shoving are each valued in chips, the shove against how often this opponent has folded its
     open to one, and the best of the three is played (:meth:`HeadsUpAgent._facing_open_short`).
+
+The big blind answers a raise by its price.
+    Above 20 big blinds the parent calls the same 43% of hands whatever the raise costs, so it
+    folds as much to a minimum raise as to one three times the size. Here the raiser holds the
+    share of hands this opponent has opened, and every hand the parent does not re-raise calls
+    when ``equity * realisation >= pot odds`` (:meth:`HeadsUpAgent._facing_open_deep`).
 
 A short stack opens small.
     With 20 big blinds or fewer the parent's small blind only shoves or folds, which folds about
@@ -40,6 +47,31 @@ What a bet contains is learned from showdowns.
 
 A postflop decision costs one evaluation of the opponent's hands per street it acted on and one
 C++ equity call: about a millisecond at 600 samples.
+
+With more than two seats, and no payout structure, four of the parent's rules change.
+
+A short stack opens small there too.
+    First in with more than 10 and at most 20 big blinds, the parent shoves what the solved
+    shove-or-fold game shoves and folds the rest, 86% of hands four-handed at 20 big blinds. Here
+    the opening range for the seat raises to two big blinds, and with two or more seats still to
+    act the solved shoves do the same above 15 big blinds: risking 20 big blinds to win the blinds
+    is a rule of the shove-or-fold game, not of this one (:meth:`HeadsUpAgent._open_short`).
+
+A re-raise that is not all-in is answered on two prices.
+    With 20 big blinds or fewer the parent prices the call of the re-raise and then shoves, which
+    after a small open is a shove with every hand. Here the shove needs the equity that a called
+    shove pays for, and a hand without it calls on the call's own price or folds
+    (:meth:`HeadsUpAgent._facing_reraise_short`).
+
+A shove over a raise and a re-raise is called tightly.
+    The parent gives every shove that follows a raise the best tenth of hands. A cold shove over
+    two raises is given the best 4%, and each seat that can still call asks for more equity
+    (:meth:`HeadsUpAgent._facing_cold_shove`).
+
+No raise on the river as a bluff.
+    The parent's river strategy mixes raises with hands that have little equity. When it picks a
+    raise with less than half the pot's equity, the decision is made on the price instead
+    (:meth:`HeadsUpAgent._river_cfr`).
 """
 
 from __future__ import annotations
@@ -52,7 +84,7 @@ import numpy as np
 import numpy.typing as npt
 
 from . import _core
-from .agent import OPEN_HU, PUSHFOLD_MAX_BB, MicroAgent
+from .agent import OPEN_BY_BEHIND, OPEN_HU, PUSHFOLD_MAX_BB, MicroAgent
 from .cards import class_combos, class_index
 from .engine import CALL, CHECK, FOLD, Action, ActionKind, Observation, Street
 from .equity import Range
@@ -77,12 +109,17 @@ COMMIT_EQUITY_MIN = 0.40  # ... down to this against one that re-raises far more
 COMMIT_EQUITY_SLOPE = 0.25  # equity dropped per unit of re-raise frequency above the prior
 SHORT_OPEN_MIN_BB = 10.0  # at or below this the small blind only shoves or folds, as the parent does
 SHORT_OPEN_STRONG = 0.10  # the best share of hands raise small at any short depth: they want a call
+SHORT_JAM_MAX_BB = 15.0  # with two or more seats still to act, a first-in shove above this depth is a small raise
+COLD_SHOVE_RANGE = 0.04  # the share of hands that shove over a raise and a re-raise
+RIVER_RAISE_EQUITY = 0.50  # at a table with more seats, a river raise needs this equity: no raise as a bluff
 MARGIN_FLOP = 0.04  # extra equity needed to call a flop bet: more bets may follow
 MARGIN_TURN = 0.02
 MARGIN_STACK = 0.02  # extra equity needed to call half the stack or more
 SHAPE_BINS = 5  # the content of a bet or a raise is learned per fifth of the range
 SHAPE_WEIGHT = 12.0  # weight of the assumed content, in bets or raises whose hand was shown
 SLOWPLAY = 0.3  # a hand strong enough to bet every time is still checked this often
+OFF_RANGE = 0.05  # a hand outside the range read from the preflop line keeps this weight, against 1 for one inside;
+# the hands weaker than the range keep at most this share of it between them
 VALUE_RAISE = 0.75  # raise a postflop bet at this equity against the range that made it
 
 
@@ -213,6 +250,7 @@ class HeadsUpAgent(MicroAgent):
         super().__init__(seed, **kwargs)  # type: ignore[arg-type]
         self.model = OpponentModel()
         self._slices: dict[tuple[int, int], tuple[_core.CompiledRange, npt.NDArray[np.float64]]] = {}
+        self._floors: dict[tuple[int, int], npt.NDArray[np.float64]] = {}
         self._combos = np.array([len(class_combos(c)) for c in range(len(self.tb.rank_hu))], dtype=np.float64)
         self._cond_equity: npt.NDArray[np.float64] = self.tb.cond * self.tb.class_equity  # row: hero class
         self._shove_folds: dict[tuple[int, ...], float] = {}
@@ -263,6 +301,26 @@ class HeadsUpAgent(MicroAgent):
             self._slices[(a, b)] = found
         return found
 
+    def _floor(self, lo: float, hi: float) -> npt.NDArray[np.float64]:
+        """Per class, the weight a hand outside the slice from ``lo`` to ``hi`` keeps in a reading.
+
+        Each keeps ``OFF_RANGE``, a twentieth of a hand inside: a stronger hand was played more
+        slowly than the frequencies say (only a limp or a call leaves such hands out), a weaker one
+        more loosely. The weaker hands are held to a twentieth of the range between them as
+        well, which matters when the range is narrow: at a twentieth each they would be half of
+        a range of 5% of hands, and a hand would read as a favourite against a seat that has
+        raised twice before the flop.
+        """
+        a = max(0, min(19, round(lo * 20)))
+        b = max(a + 1, min(20, round(hi * 20)))
+        found = self._floors.get((a, b))
+        if found is None:
+            stronger = Range.top_fraction([int(x) for x in self.tb.order_hu], a / 20).weights
+            weaker = OFF_RANGE * min(1.0, (b - a) / (20 - b)) if b < 20 else 0.0
+            found = OFF_RANGE * stronger + weaker * (1.0 - stronger)
+            self._floors[(a, b)] = found
+        return found
+
     def _villain_slice(self, history: History, hero: int, button: int) -> tuple[float, float]:
         """The opponent's preflop range as a slice of the ranking, from its line this hand."""
         m = self.model
@@ -296,7 +354,7 @@ class HeadsUpAgent(MicroAgent):
     # ------------------------------------------------------------------
     def act(self, obs: Observation) -> Action:
         if len(obs.stacks) != 2:
-            return super().act(obs)
+            return self._act_table(obs)
         t0 = time.perf_counter_ns()
         self.decisions += 1
         obs = callable_view(obs)
@@ -308,6 +366,8 @@ class HeadsUpAgent(MicroAgent):
             action = self._facing_open_short(obs)
         elif self._is_short_open(obs):
             action = self._open_short(obs)
+        elif self._is_deep_reply(obs):
+            action = self._facing_open_deep(obs, t0)
         else:
             action = self._preflop(obs, t0)
         self.last_latency_ns = time.perf_counter_ns() - t0
@@ -360,9 +420,11 @@ class HeadsUpAgent(MicroAgent):
     # ------------------------------------------------------------------
     @staticmethod
     def _is_short_open(obs: Observation) -> bool:
-        """Preflop, small blind, nobody has raised, with more than 10 and at most 20 big blinds."""
-        raised = any(st == 0 and kind == _RAISE for st, _s, kind, _a in obs.history)
-        first_in = obs.to_call > 0 and obs.bet == obs.small_blind and not raised
+        """Preflop, first in (nobody has called or raised), with more than 10 and at most 20 big blinds."""
+        entered = any(st == 0 and kind in (_CALL, _RAISE) for st, _s, kind, _a in obs.history)
+        first_in = obs.to_call > 0 and not entered
+        if len(obs.stacks) == 2:
+            first_in = first_in and obs.bet == obs.small_blind
         bb = obs.big_blind
         return first_in and obs.can_raise and SHORT_OPEN_MIN_BB * bb < obs.effective_stack <= PUSHFOLD_MAX_BB * bb
 
@@ -372,15 +434,24 @@ class HeadsUpAgent(MicroAgent):
         The parent folds every hand the shove-or-fold solution does not shove. Those hands are
         too weak to shove 10 to 20 big blinds but not to raise two, so they open small, and the
         strongest hands open small as well so that a small raise is not always a weak one.
+
+        Against one seat that is the whole rule. With two or more seats still to act, the
+        opening range is the parent's for that many seats, and above 15 big blinds the hands the
+        solved game shoves raise small as well.
         """
         cls = class_index(obs.hole[0], obs.hole[1])
-        rank = float(self.tb.rank_hu[cls])
+        behind = obs.n_in_hand - 1
+        if behind == 1:
+            rank, opening = float(self.tb.rank_hu[cls]), OPEN_HU
+        else:
+            rank, opening = float(self.tb.rank_multi[cls]), OPEN_BY_BEHIND[min(7, behind)]
+        eff_bb = obs.effective_stack / obs.big_blind
         small = self._clamp_raise(obs, max(2 * obs.big_blind, obs.min_raise_to))
-        if rank <= SHORT_OPEN_STRONG:
+        if rank <= SHORT_OPEN_STRONG * opening / OPEN_HU:
             return small
-        if self.rng.random() < self.tb.pushfold_jam(obs.effective_stack / obs.big_blind, cls, 2):
-            return self._shove(obs)
-        return small if rank <= OPEN_HU else FOLD
+        if self.rng.random() < self.tb.pushfold_jam(eff_bb, cls, behind + 1):
+            return self._shove(obs) if behind == 1 or eff_bb <= SHORT_JAM_MAX_BB else small
+        return small if rank <= opening else FOLD
 
     # ------------------------------------------------------------------
     # preflop: a raise we have not answered yet, with a short stack
@@ -491,16 +562,161 @@ class HeadsUpAgent(MicroAgent):
         return CALL if call[cls] > 0.0 else FOLD
 
     # ------------------------------------------------------------------
+    # preflop: the small blind's opening raise, above the short-stack depth
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _is_deep_reply(obs: Observation) -> bool:
+        """Preflop in the big blind, facing the small blind's first raise, with more than 20 big blinds.
+
+        A raise that is all-in, or large enough to count as a shove, is left to the parent.
+        """
+        villain = 1 - obs.seat
+        bb = obs.big_blind
+        pre = [(seat, kind) for st, seat, kind, _a in obs.history if st == 0]
+        return (
+            pre == [(villain, _RAISE)]
+            and obs.button == villain
+            and 0 < obs.to_call < obs.stack
+            and obs.stacks[villain] > 0
+            and obs.bets[villain] < JAM_OVERSIZE_BB * bb
+            and obs.effective_stack > PUSHFOLD_MAX_BB * bb
+        )
+
+    def _facing_open_deep(self, obs: Observation, t0: int) -> Action:
+        """Re-raise what the parent re-raises; call with every other hand that has the price.
+
+        The raiser holds the top share of hands that this opponent has opened, so a seat that
+        seldom raises is given a strong range and called tightly. The call is out of position:
+        the hand's equity against that range is discounted before it is compared with the pot odds.
+        """
+        action = self._preflop(obs, t0)
+        if action.kind == ActionKind.RAISE:
+            return action
+        cls = class_index(obs.hole[0], obs.hole[1])
+        lo, hi = self._villain_slice(obs.history, obs.seat, obs.button)
+        eq = self.tb.equity_vs_class_range(cls, self._band(lo, hi))
+        need = obs.to_call / (obs.pot + obs.to_call)
+        return CALL if eq * REALISATION_OOP >= need else FOLD
+
+    # ------------------------------------------------------------------
+    # tables with more than two seats
+    # ------------------------------------------------------------------
+    def _act_table(self, obs: Observation) -> Action:
+        """The parent's play, with a short stack's opens, a re-raise at that depth and a cold shove decided here.
+
+        With a payout structure every decision is the parent's, which values them in prize money.
+        """
+        if obs.payouts or obs.street != Street.PREFLOP:
+            return super().act(obs)  # postflop the parent decides; its river raises pass through _river_cfr
+        t0 = time.perf_counter_ns()
+        self.decisions += 1
+        if self._is_short_open(obs):
+            action = self._open_short(obs)
+        elif self._is_cold_shove(obs):
+            action = self._facing_cold_shove(obs)
+        elif self._is_short_reraise(obs):
+            action = self._facing_reraise_short(obs)
+        else:
+            action = self._preflop(obs, t0)
+        self.last_latency_ns = time.perf_counter_ns() - t0
+        return action
+
+    @staticmethod
+    def _is_cold_shove(obs: Observation) -> bool:
+        """Preflop, facing an all-in that is the third raise or later, over a re-raise that was not ours.
+
+        We may have made the first raise. A shove that answers our own re-raise is left to the parent.
+        """
+        raises = [seat for st, seat, kind, _a in obs.history if st == 0 and kind == _RAISE]
+        allin = obs.to_call > 0 and (obs.stacks[raises[-1]] == 0 or obs.to_call >= obs.stack) if raises else False
+        return len(raises) >= 3 and allin and obs.seat not in raises[1:]
+
+    def _facing_cold_shove(self, obs: Observation) -> Action:
+        """Call a shove over a raise and a re-raise on its price against the best 4% of hands.
+
+        Every other seat that is still in and has chips can call behind us with a hand that
+        re-raised: each one adds two points to the equity needed, as the parent adds for seats
+        that have not acted. A hand well ahead of the shoving range shoves over it to play one opponent.
+        """
+        cls = class_index(obs.hole[0], obs.hole[1])
+        shover = [seat for st, seat, kind, _a in obs.history if st == 0 and kind == _RAISE][-1]
+        live = sum(
+            1 for i, stack in enumerate(obs.stacks) if obs.in_hand[i] and stack > 0 and i not in (obs.seat, shover)
+        )
+        eq = self.tb.equity_vs_class_range(cls, self._class_range(COLD_SHOVE_RANGE))
+        if eq <= obs.to_call / (obs.pot + obs.to_call) + 0.02 * live:
+            return FOLD
+        if live and obs.can_raise and obs.stack > obs.to_call and eq > 0.55:
+            return self._shove(obs)
+        return CALL
+
+    @staticmethod
+    def _is_short_reraise(obs: Observation) -> bool:
+        """Preflop with 20 big blinds or fewer, facing a second raise or later that is not all-in."""
+        raises = [seat for st, seat, kind, _a in obs.history if st == 0 and kind == _RAISE]
+        return (
+            len(raises) >= 2
+            and obs.can_raise
+            and 0 < obs.to_call < obs.stack
+            and obs.stacks[raises[-1]] > 0
+            and obs.effective_stack <= PUSHFOLD_MAX_BB * obs.big_blind
+        )
+
+    def _facing_reraise_short(self, obs: Observation) -> Action:
+        """Answer a re-raise by two prices: the stack's for a shove, the call's for a call.
+
+        The parent takes the price of calling the re-raise and then shoves. A raise to two big
+        blinds that is re-raised to four is offered better than four to one on that call, so
+        every hand that opened would shove 20 big blinds. The price for a shove is the one it gets
+        when the re-raiser calls it: the chips still to go in against the pot with both stacks in
+        it. A hand without that price calls when the call has its own, with the discount for
+        playing the hand out, unless the call would put a third of the stack in the pot, where
+        folding later is not possible. The re-raiser holds the best tenth of hands, the best 4%
+        when its raise is the third or later, and each other seat that can still act adds two
+        points to either price.
+        """
+        cls = class_index(obs.hole[0], obs.hole[1])
+        raises = [seat for st, seat, kind, _a in obs.history if st == 0 and kind == _RAISE]
+        raiser = raises[-1]
+        stack = min(obs.stack + obs.bet, obs.stacks[raiser] + obs.bets[raiser])  # what the two can play for
+        need = (stack - obs.bet) / (obs.pot - obs.bet - obs.bets[raiser] + 2 * stack)
+        others = [i for i, chips in enumerate(obs.stacks) if obs.in_hand[i] and i not in (obs.seat, raiser)]
+        margin = 0.02 * sum(1 for i in others if obs.stacks[i] > 0)
+        eq = self.tb.equity_vs_class_range(cls, self._class_range(0.10 if len(raises) == 2 else COLD_SHOVE_RANGE))
+        if eq > need + margin:
+            return self._shove(obs)
+        if obs.bet + obs.to_call >= COMMITTED * (obs.stack + obs.bet):
+            return FOLD
+        seats = len(obs.stacks)
+        last = all((obs.seat - obs.button - 1) % seats > (i - obs.button - 1) % seats for i in (raiser, *others))
+        realisation = REALISATION_IP if last else REALISATION_OOP
+        return CALL if eq * realisation >= obs.to_call / (obs.pot + obs.to_call) + margin else FOLD
+
+    def _river_cfr(self, obs: Observation, eq: float) -> Action | None:
+        """The parent's river strategy, less the raises it makes as bluffs.
+
+        ``None`` hands the decision to the parent's thresholds, which fold or call on the price.
+        """
+        action = super()._river_cfr(obs, eq)
+        bluff = action is not None and action.kind == ActionKind.RAISE and obs.to_call > 0 and eq < RIVER_RAISE_EQUITY
+        return None if bluff and not obs.payouts else action
+
+    # ------------------------------------------------------------------
     # postflop
     # ------------------------------------------------------------------
-    def _odds(self, kind: str, standing: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-        """How often the opponent bets (``kind`` "bet") or raises a bet ("raise") with a hand at each ``standing``.
+    def _odds(
+        self, kind: str, below: npt.NDArray[np.float64], tied: npt.NDArray[np.float64]
+    ) -> npt.NDArray[np.float64]:
+        """How often the opponent bets (``kind`` "bet") or raises a bet ("raise") with each hand.
 
-        ``standing`` is the share of its range a hand beats. Until hands are shown, a seat that bets
-        with frequency ``a`` is taken to bet the top ``a * (1 - bluffs)`` of its range every time and
-        anything weaker with one fixed probability. Each fifth of the range is then scaled by
-        :meth:`OpponentModel.content`: up where this opponent's shown bets have come from, down
-        where they have not.
+        ``below`` is the share of its range a hand beats and ``tied`` the share it ties with, itself
+        included (:meth:`_standings`). Until hands are shown, a seat that bets with frequency ``a``
+        is taken to bet the top ``a * (1 - bluffs)`` of its range every time and anything weaker
+        with one fixed probability. Hands that tie across that line bet every time for the part of
+        them above it: taken whole at their middle, a large tie at the top of a range (the usual
+        case once a raise has cut the range down) falls below the line and is never a value hand.
+        Each fifth of the range is then scaled by :meth:`OpponentModel.content`: up where this
+        opponent's shown bets have come from, down where they have not.
         """
         m = self.model
         if kind == "bet":
@@ -514,18 +730,30 @@ class HeadsUpAgent(MicroAgent):
         always = np.clip(edges[1:] - np.maximum(edges[:-1], 1.0 - value), 0.0, None)  # part of each fifth always bet
         assumed = (always + (1.0 / SHAPE_BINS - always) * bluff) / rate
         factor = np.asarray(m.content(kind, assumed.tolist()))
-        fifth = np.minimum(SHAPE_BINS - 1, (standing * SHAPE_BINS).astype(np.intp))
-        odds: npt.NDArray[np.float64] = np.minimum(1.0, np.where(standing >= 1.0 - value, 1.0, bluff) * factor[fifth])
+        fifth = np.minimum(SHAPE_BINS - 1, ((below + 0.5 * tied) * SHAPE_BINS).astype(np.intp))
+        always = self._above(below, tied, 1.0 - value)
+        odds: npt.NDArray[np.float64] = np.minimum(1.0, (bluff + (1.0 - bluff) * always) * factor[fifth])
         return odds
 
     @staticmethod
-    def _standings(weights: npt.NDArray[np.float64], groups: npt.NDArray[np.intp]) -> npt.NDArray[np.float64]:
-        """The share of the weighted range each hand beats; ``groups`` numbers the hands' ranks, weakest first."""
+    def _above(below: npt.NDArray[np.float64], tied: npt.NDArray[np.float64], line: float) -> npt.NDArray[np.float64]:
+        """The part of each hand's tie that stands above ``line``, from 0 to 1."""
+        part: npt.NDArray[np.float64] = np.clip((below + tied - line) / np.maximum(tied, 1e-12), 0.0, 1.0)
+        return part
+
+    @staticmethod
+    def _standings(
+        weights: npt.NDArray[np.float64], groups: npt.NDArray[np.intp]
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        """For each hand, the share of the weighted range it beats and the share it ties with, itself included.
+
+        ``groups`` numbers the hands' ranks, weakest first. A hand's standing is the first plus half the second.
+        """
         mass = np.bincount(groups, weights=weights)
         total = float(mass.sum())
         if total <= 0.0:
-            return np.full(len(weights), 0.5)
-        return ((np.cumsum(mass) - 0.5 * mass) / total)[groups]
+            return np.zeros(len(weights)), np.ones(len(weights))
+        return ((np.cumsum(mass) - mass) / total)[groups], (mass / total)[groups]
 
     def _reading(
         self,
@@ -538,9 +766,12 @@ class HeadsUpAgent(MicroAgent):
     ) -> Reading:
         """The opponent's possible hands, weighted by what it did this hand.
 
-        It starts with its preflop range (:meth:`_villain_slice`) less the cards in view. At each of
-        its actions after the flop the hands are ordered by what they make on that street's board,
-        and each is scaled by how often a hand standing there takes the action: a bet or raise by
+        It starts with its preflop range (:meth:`_villain_slice`) less the cards in view. Hands
+        outside that range are kept at a small weight (:meth:`_floor`): the range is a guess from
+        frequencies, and an opponent that limps a strong hand or calls with one it would be expected
+        to raise must stay possible, or no later action can bring the hand back. At each of its
+        actions after the flop the hands are ordered by what they make on that street's board, and
+        each is scaled by how often a hand standing there takes the action: a bet or raise by
         :meth:`_odds`, a check by the chance it does not bet, and a call of our bet drops the
         weakest hands, which would have folded. A draw therefore sits among the weak hands, where a
         bet with it is a bluff, and keeps its chance to improve when equity is taken against the
@@ -548,13 +779,9 @@ class HeadsUpAgent(MicroAgent):
         is then marked with where that hand stood.
         """
         lo, hi = self._villain_slice(history, hero, button)
-        weights = self._slice(lo, hi)[1][self._hand_class]
-        free = ~self._holds[[*hole, *board]].any(axis=0)
-        hands = np.flatnonzero(free if shown else free & (weights > 0.0))
+        weights = np.maximum(self._slice(lo, hi)[1], self._floor(lo, hi))[self._hand_class]
+        hands = np.flatnonzero(~self._holds[[*hole, *board]].any(axis=0))
         w = weights[hands]
-        if not w.any():
-            hands = np.flatnonzero(free)
-            w = np.ones(len(hands))
         track = -1
         if shown:
             row = self._hand_row[(min(shown), max(shown))]
@@ -579,17 +806,17 @@ class HeadsUpAgent(MicroAgent):
                     cards[:, 2:] = board[: 2 + street]
                     groups = np.unique(_core.evaluate_batch(cards), return_inverse=True)[1]
                     ranked = street
-                standing = self._standings(w, groups)
+                below, tied = self._standings(w, groups)
                 scaled = w
                 if kind == _RAISE:
                     which = "raise" if bettor == hero else "bet"
                     if track >= 0:
-                        marks.append((which, float(standing[track])))
-                    scaled = w * self._odds(which, standing)
+                        marks.append((which, float(below[track] + 0.5 * tied[track])))
+                    scaled = w * self._odds(which, below, tied)
                 elif kind == _CALL and bettor == hero:
-                    scaled = w * (standing >= fold_rate)
+                    scaled = w * self._above(below, tied, fold_rate)
                 elif bettor == -1:  # checked with the option to bet
-                    scaled = w * np.maximum(SLOWPLAY, 1.0 - self._odds("bet", standing))
+                    scaled = w * np.maximum(SLOWPLAY, 1.0 - self._odds("bet", below, tied))
                 if scaled.any():
                     w = scaled
             if kind == _RAISE:
