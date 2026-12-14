@@ -20,6 +20,7 @@ from microholdem.cards import card_str, parse_cards
 from microholdem.engine import CALL, CHECK, FOLD, ActionKind, HandConfig, Observation, play_hand
 from microholdem.engine import Action as AgentAction
 from microholdem.engine import Bot as EngineBot
+from microholdem.headsup import OpponentModel
 
 PHASES = ("preflop", "flop", "turn", "river")
 NAMES = {
@@ -395,6 +396,90 @@ def test_cards_shown_at_showdown_reach_the_opponent_model() -> None:
         river_bet_called(bot, showdown)  # won by a fold, or malformed: the hand counts, no cards do
     assert sum(bot.agent.model.shown["bet"]) == 2.0
     assert bot.agent.model.hands == 8
+
+
+SIX_SEATS = {"your_seat": 4, "game_config": {"small_blind": 50, "big_blind": 100, "ante": 0, "num_players": 6}}
+
+
+def test_the_last_two_seats_of_a_larger_table_reach_the_opponent_model() -> None:
+    # A busted seat keeps its chair with a stack of 0: the last two players of a six-seat table are seats
+    # 2 and 4 here, and the seat left with us is the opponent the model describes.
+    bot = MicroholdemBot()
+    bot.on_match_start(SIX_SEATS)
+    prior = bot.agent.model.rate("sb_open")
+    opens = [entry(2, "post_small_blind", 50), entry(4, "post_big_blind", 100), entry(2, "raise", 250)]
+    for hand in range(1, 6):  # three seats still have chips: nothing is counted
+        stacks = [0, 9_000, 20_000, 0, 31_000, 0]
+        bot.on_round_start({"round_number": hand, "state": {"hand_number": hand, "stacks": stacks}})
+        history = [entry(1, "fold", 0), *opens, entry(4, "fold", 0)]
+        bot.on_round_result({"result": {"hand_number": hand, "action_history": history}})
+    assert bot.agent.model.hands == 0
+    for hand in range(6, 16):  # the opponent (seat 2) opens its button ten times; we fold
+        stacks = [0, 0, 29_000, 0, 31_000, 0]
+        bot.on_round_start({"round_number": hand, "state": {"hand_number": hand, "stacks": stacks}})
+        bot.on_round_result({"result": {"hand_number": hand, "action_history": [*opens, entry(4, "fold", 0)]}})
+    assert bot.agent.model.hands == 10
+    assert bot.agent.model.rate("sb_open") > prior + 0.1
+
+
+def test_the_model_keeps_the_two_seats_apart_whichever_has_the_button() -> None:
+    # We are seat 1 and the opponent seat 4. Its opens from the small blind are counted; ours are not.
+    bot = MicroholdemBot()
+    bot.on_match_start({**SIX_SEATS, "your_seat": 1})
+    prior = bot.agent.model.rate("sb_open")
+    stacks = [0, 31_000, 0, 0, 29_000, 0]
+    ours = [
+        entry(1, "post_small_blind", 50),
+        entry(4, "post_big_blind", 100),
+        entry(1, "raise", 250),
+        entry(4, "fold", 0),
+    ]
+    for hand in range(1, 11):
+        bot.on_round_start({"round_number": hand, "state": {"hand_number": hand, "stacks": stacks}})
+        bot.on_round_result({"result": {"hand_number": hand, "action_history": ours}})
+    assert bot.agent.model.hands == 10
+    assert bot.agent.model.rate("sb_open") == prior  # our own opens say nothing about the opponent
+    assert bot.agent.model.rate("bb_fold") > OpponentModel.PRIORS["bb_fold"][0] + 0.1  # its folds to them do
+    theirs = [
+        entry(4, "post_small_blind", 50),
+        entry(1, "post_big_blind", 100),
+        entry(4, "raise", 250),
+        entry(1, "fold", 0),
+    ]
+    for hand in range(11, 21):
+        bot.on_round_start({"round_number": hand, "state": {"hand_number": hand, "stacks": stacks}})
+        bot.on_round_result({"result": {"hand_number": hand, "action_history": theirs}})
+    assert bot.agent.model.rate("sb_open") > prior + 0.1
+
+
+def test_cards_shown_by_the_last_opponent_of_a_larger_table_reach_the_model() -> None:
+    # The opponent (seat 2) opens, we (seat 4) call, three checks each way, then it bets the river and we call.
+    bot = MicroholdemBot()
+    bot.on_match_start(SIX_SEATS)
+    history = [
+        entry(2, "post_small_blind", 50),
+        entry(4, "post_big_blind", 100),
+        entry(2, "raise", 250),
+        entry(4, "call", 150),
+        *(entry(seat, "check", 0, phase) for phase in ("flop", "turn") for seat in (4, 2)),
+        entry(4, "check", 0, "river"),
+        entry(2, "raise", 300, "river"),
+    ]
+    bot.on_round_start({"round_number": 1, "state": {"hand_number": 1, "stacks": [0, 0, 30_000, 0, 30_000, 0]}})
+    action = bot.decide(
+        turn_request(
+            seat=4, dealer=2, phase="river", board=["Kh", "8d", "3c", "2s", "Jc"], hole=["Ah", "8s"], pot=800,
+            stacks=[0, 0, 29_450, 0, 29_750, 0], to_call=300, min_raise=600, max_raise=29_750,
+            valid=["fold", "call", "raise"], history=history,
+        )
+    )  # fmt: skip
+    assert action.action in ("fold", "call", "raise")
+    ours = {"seat": 4, "hole_cards": ["Ah", "8s"], "hand_rank": "Pair", "best_hand": []}
+    theirs = {"seat": 2, "hole_cards": ["Ks", "Kd"], "hand_rank": "Three of a Kind", "best_hand": []}
+    result = {"action_history": [*history, entry(4, "call", 300, "river")], "showdown": [ours, theirs]}
+    bot.on_round_result({"result": result})
+    assert bot.agent.model.hands == 1
+    assert bot.agent.model.shown["bet"] == [0.0, 0.0, 0.0, 0.0, 1.0]  # it bet the river with top set
 
 
 @pytest.mark.parametrize(

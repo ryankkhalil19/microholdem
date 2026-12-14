@@ -99,7 +99,7 @@ it is why the agent's result is reported as points and table wins rather than as
 ```bash
 git clone https://github.com/ryankkhalil19/microholdem && cd microholdem
 python -m pip install -e ".[dev]"          # builds the C++ extension (needs a C++17 compiler)
-pytest -q                                   # 121 tests, about 10 s, includes the exhaustive 7-card census
+pytest -q                                   # 125 tests, about 10 s, includes the exhaustive 7-card census
 ruff check src tests && mypy               # lint and strict type check (package and tests)
 python -m microholdem.bench --out bench    # full benchmark, about 15 s
 python -m microholdem.simulate sng --tables 100 --lineup micro,granite,blitz,sponge,oracle,jammer,scatter,passenger
@@ -169,7 +169,8 @@ and an ICM risk premium on stack-committing calls.
 four changes when no payout structure is given: a stack of 10 to 20 big blinds opens small first in instead
 of only shoving or folding, a re-raise at that depth is answered on the price of playing for the stack or
 of the call, a shove over a raise and a re-raise is called against a tighter range, and the river
-strategy's raises with less than half the equity are decided on the price instead. At two seats it keeps
+strategy's raises with less than half the equity are decided on the price instead. Once only two seats of
+a larger table still hold chips, it plays them as a two-seat table. At two seats it keeps
 `OpponentModel`, eleven smoothed frequencies of the seat across the table (opens, limps, re-raises, shoves,
 folds to a shove, postflop bets, raises and folds) and a count of how strong its shown bets and raises were,
 updated once per finished hand. Pot odds are taken on the chips the agent

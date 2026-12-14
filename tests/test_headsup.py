@@ -8,7 +8,7 @@ from microholdem.agent import MicroAgent
 from microholdem.archetypes import make_archetype
 from microholdem.cards import parse_cards
 from microholdem.engine import ActionKind, Observation
-from microholdem.headsup import HeadsUpAgent, OpponentModel, callable_view
+from microholdem.headsup import HeadsUpAgent, OpponentModel, callable_view, last_two_view
 from microholdem.simulate import run_duel
 
 FOLD, CHECK, CALL, RAISE = (int(k) for k in (ActionKind.FOLD, ActionKind.CHECK, ActionKind.CALL, ActionKind.RAISE))
@@ -631,3 +631,123 @@ def test_middle_pair_does_not_answer_a_raise_with_a_raise() -> None:
         # A set of sevens is still raised, and raised again.
         assert agent.act(replace(first, hole=(sevens[0], sevens[1]))).kind == ActionKind.RAISE
         assert agent.act(replace(second, hole=(sevens[0], sevens[1]))).kind == ActionKind.RAISE
+
+
+# ----------------------------------------------------------------------------
+# the last two seats of a larger table
+# ----------------------------------------------------------------------------
+def seated(o: Observation, seats: tuple[int, int] = (2, 4), n: int = 6, button: int = 0) -> Observation:
+    """``o``, a two-seat observation, as it reads at a table of ``n`` seats where every other seat has busted."""
+
+    def spread(values: tuple[object, ...], empty: object) -> tuple[object, ...]:
+        out = [empty] * n
+        for k, seat in enumerate(seats):
+            out[seat] = values[k]
+        return tuple(out)
+
+    return replace(
+        o,
+        seat=seats[o.seat],
+        stacks=spread(o.stacks, 0),  # type: ignore[arg-type]
+        bets=spread(o.bets, 0),  # type: ignore[arg-type]
+        in_hand=spread(o.in_hand, False),  # type: ignore[arg-type]
+        button=button,
+        history=tuple((st, seats[seat], kind, amount) for st, seat, kind, amount in o.history),
+    )
+
+
+def mirrored(o: Observation) -> Observation:
+    """A two-seat observation with the two seats' numbers exchanged: the same hand from the same player."""
+    return replace(
+        o,
+        seat=1 - o.seat,
+        stacks=o.stacks[::-1],
+        bets=o.bets[::-1],
+        in_hand=o.in_hand[::-1],
+        button=1 - o.button,
+        history=tuple((st, 1 - seat, kind, amount) for st, seat, kind, amount in o.history),
+    )
+
+
+def last_two_spots() -> list[Observation]:
+    first = limped_flop("9h 7s", MERCURY, pot=658, to_call=210, stacks=(9_566, 9_776), bets=(334, 124),
+                        min_raise_to=544, max_raise_to=9_900)  # fmt: skip
+    return [
+        small_blind("Kd 7c", 15),
+        small_blind("9d 6c", 40),
+        deep_open("Td 4c"),
+        deep_open("9d 6d"),
+        short_open("Qd Tc", 15),
+        short_open("Kd 4d", 12),
+        flop(()),
+        flop(((1, 1, CHECK, 0),)),
+        flop(((1, 1, RAISE, 250), (1, 0, CALL, 250), (2, 1, RAISE, 600)), street=2),
+        first,
+    ]
+
+
+def test_two_seats_left_at_a_larger_table_read_as_a_heads_up_table() -> None:
+    # A busted seat keeps its chair on Chipzen, so the last two players of a six-seat table still sit at six
+    # seats. The small blind acts first before the flop there and last after it, as at a two-seat table.
+    for o in last_two_spots():
+        assert last_two_view(o) is None  # already two seats
+        for seats, button in (((2, 4), 0), ((0, 5), 5), ((1, 2), 3), ((3, 4), 4)):
+            assert last_two_view(seated(o, seats, button=button)) == o
+        assert last_two_view(seated(o, n=3, seats=(0, 2), button=1)) == o
+        # The small blind in the higher seat: the two keep their table order, so the button is seat 1.
+        for seats, button in (((4, 2), 2), ((5, 0), 3), ((3, 1), 1)):
+            view = last_two_view(seated(o, seats, button=button))
+            assert view == mirrored(o) and view is not None and view.button == 1
+    o = deep_open("Td 4c")
+    # A third seat that still has chips, in the hand or folded, is a third player.
+    folded = seated(o)
+    folded = replace(folded, stacks=(0, 3_000, *folded.stacks[2:]), history=((0, 1, 0, 0), *folded.history))
+    assert last_two_view(folded) is None
+    live = replace(folded, in_hand=(False, True, *folded.in_hand[2:]), n_in_hand=3, history=folded.history[1:])
+    assert last_two_view(live) is None
+    # A third seat that is all-in is still in the hand.
+    allin = replace(live, stacks=(0, 0, *live.stacks[2:]), bets=(0, 100, *live.bets[2:]))
+    assert last_two_view(allin) is None
+
+
+def test_the_last_two_seats_are_played_by_the_heads_up_rules() -> None:
+    changed = 0
+    for o in last_two_spots():
+        for seed in range(3):
+            two, six = HeadsUpAgent(seed=seed, samples=400), HeadsUpAgent(seed=seed, samples=400)
+            action = two.act(o)
+            assert six.act(seated(o)) == action
+            assert six.decisions == two.decisions == 1
+            # ... whichever of the two seats has the small blind.
+            assert HeadsUpAgent(seed=seed, samples=400).act(seated(o, seats=(4, 2))) == action
+            changed += MicroAgent(seed=seed, samples=400).act(seated(o)) != action
+    assert changed >= 6  # the parent folds the two big blinds and plays the flop without a reading
+    # What the model has learned about the opponent is used there too.
+    for seed in range(3):
+        two, six = HeadsUpAgent(seed=seed, samples=64), HeadsUpAgent(seed=seed, samples=64)
+        for agent in (two, six):
+            for _ in range(30):  # an opponent that never raises its button
+                agent.observe_hand(((0, 0, CALL, 50), (0, 1, CHECK, 0)), 1, 0, 100, 10_000)
+        mix = [defend_mix(agent, 250) for agent in (two, HeadsUpAgent(seed=seed, samples=64))]
+        assert mix[0][ActionKind.FOLD] > mix[1][ActionKind.FOLD] + 0.1
+        for hole, _weight in starting_hands()[::9]:
+            assert six.act(seated(deep_open(hole, 250))) == two.act(deep_open(hole, 250))
+
+
+def test_a_short_stack_opens_small_when_the_ante_is_counted_in_its_bet() -> None:
+    # microholdem's engine puts the ante in the street bet, so the small blind's bet is 60 at 50/100 with an
+    # ante of 10. The short open looked for a bet of exactly the small blind and folded these hands.
+    plain = small_blind("Qs 2s", 15)
+    ante = replace(plain, ante=10, pot=170, bets=(60, 110), stacks=(1_440, 1_390))
+    assert HeadsUpAgent._is_short_open(plain) and HeadsUpAgent._is_short_open(ante)
+    assert HeadsUpAgent._is_short_open(replace(plain, ante=10))  # Chipzen keeps an ante out of the bets
+    for seed in range(3):
+        assert HeadsUpAgent(seed=seed, samples=64).act(ante) == HeadsUpAgent(seed=seed, samples=64).act(plain)
+        assert HeadsUpAgent(seed=seed, samples=64).act(seated(ante)) == HeadsUpAgent(seed=seed, samples=64).act(plain)
+    assert not HeadsUpAgent._is_short_open(replace(ante, bets=(110, 110), to_call=0))
+
+
+def test_a_payout_structure_keeps_the_last_two_seats_with_the_parent() -> None:
+    for o in last_two_spots():
+        paid = replace(seated(o), payouts=(50.0, 30.0, 20.0))
+        assert HeadsUpAgent(seed=3, samples=64).act(paid) == MicroAgent(seed=3, samples=64).act(paid)
