@@ -2,7 +2,7 @@
 
 A ``chipzen.Bot`` that plays No-Limit Hold'em with :class:`microholdem.headsup.HeadsUpAgent`, which
 adapts to the opponent at two-seat tables and plays ``MicroAgent``'s rules, four of them changed, at
-larger ones. Each
+larger ones, until two seats are left. Each
 ``turn_request`` is rebuilt into the ``Observation`` microholdem's own engine would give the acting
 seat: per-seat stacks and street bets, who is still in the hand, the blinds and the action history
 are all replayed from the hand's ``action_history`` (Chipzen POKER-GAME-STATE-PROTOCOL sections 3.3
@@ -200,12 +200,18 @@ class MicroholdemBot(Bot):
         self.hand_cards = ((), ())
 
     def on_round_result(self, message: dict[str, Any]) -> None:
-        """Feed the finished hand to the opponent model (two-seat tables only)."""
+        """Feed the finished hand to the opponent model, when two seats began it with chips.
+
+        That is every hand of a two-seat table and the last hands of a larger one, where busted
+        seats keep their chairs. The agent numbers the two seats 0 and 1 in table order.
+        """
         try:
             result = message.get("result")
             entries = result.get("action_history") if isinstance(result, dict) else None
-            if not isinstance(entries, list) or len(self.hand_stacks) != 2 or self.seat not in (0, 1):
+            live = [seat for seat, chips in enumerate(self.hand_stacks) if chips > 0]
+            if not isinstance(entries, list) or len(live) != 2 or self.seat not in live:
                 return
+            index = {seat: k for k, seat in enumerate(live)}
             history: list[tuple[int, int, int, int]] = []
             button = -1
             big_blind = self.big_blind
@@ -215,24 +221,27 @@ class MicroholdemBot(Bot):
                 name = str(entry.get("action", ""))
                 seat, amount = _int(entry.get("seat"), -1), _int(entry.get("amount"))
                 if name == "post_small_blind":
-                    button = seat  # heads-up, the button posts the small blind
+                    button = index.get(seat, -1)  # heads-up, the button posts the small blind
                     big_blind = max(big_blind, 2 * amount)
                 elif name == "post_big_blind":
                     big_blind = max(big_blind, amount)
-                elif name in PLAYER_ACTIONS and seat in (0, 1):
-                    history.append((STREETS.get(str(entry.get("phase")), 0), seat, int(PLAYER_ACTIONS[name]), amount))
+                elif name in PLAYER_ACTIONS and seat in index:
+                    street = STREETS.get(str(entry.get("phase")), 0)
+                    history.append((street, index[seat], int(PLAYER_ACTIONS[name]), amount))
             if button in (0, 1):
                 hole, board = self.hand_cards
-                stack = min(self.hand_stacks)
-                self.agent.observe_hand(history, self.seat, button, big_blind, stack, hole, board, self._shown(result))
+                hero = index[self.seat]
+                stack = min(self.hand_stacks[seat] for seat in live)
+                shown = self._shown(result, live[1 - hero])
+                self.agent.observe_hand(history, hero, button, big_blind, stack, hole, board, shown)
         except Exception as exc:  # the model is an aid; never let it break a match
             print(f"microholdem: {type(exc).__name__}: {exc}; hand not counted", file=sys.stderr)
 
-    def _shown(self, result: dict[str, Any]) -> tuple[int, ...]:
-        """The opponent's hole cards if the hand went to showdown, else ``()``."""
+    def _shown(self, result: dict[str, Any], opponent: int) -> tuple[int, ...]:
+        """The hole cards of the seat ``opponent`` if the hand went to showdown, else ``()``."""
         entries = result.get("showdown")
         for entry in entries if isinstance(entries, list) else []:
-            if isinstance(entry, dict) and _int(entry.get("seat"), -1) == 1 - self.seat:
+            if isinstance(entry, dict) and _int(entry.get("seat"), -1) == opponent:
                 cards = entry.get("hole_cards")
                 if isinstance(cards, list) and len(cards) == 2:
                     return tuple(parse_card(str(card)) for card in cards)

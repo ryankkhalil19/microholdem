@@ -48,7 +48,9 @@ What a bet contains is learned from showdowns.
 A postflop decision costs one evaluation of the opponent's hands per street it acted on and one
 C++ equity call: about a millisecond at 600 samples.
 
-With more than two seats, and no payout structure, four of the parent's rules change.
+With more than two seats, and no payout structure, four of the parent's rules change. Once only two
+seats of such a table still hold chips, the hand is played by the two-seat rules above
+(:func:`last_two_view`), and the hands played from then on are the opponent model's.
 
 A short stack opens small there too.
     First in with more than 10 and at most 20 big blinds, the parent shoves what the solved
@@ -135,6 +137,34 @@ def callable_view(obs: Observation) -> Observation:
     if excess == 0:
         return obs
     return replace(obs, pot=obs.pot - excess, bets=tuple(min(b, limit) for b in obs.bets))
+
+
+def last_two_view(obs: Observation) -> Observation | None:
+    """``obs`` as a two-seat table, when it has more seats and only two of them still hold chips; else ``None``.
+
+    A seat that has busted keeps its chair (Chipzen protocol 5.9): it has no chips and is not in
+    the hand. Between the two seats left the small blind acts first before the flop and last
+    after it, so the hand is a heads-up hand in all but its seat numbers. The two seats become
+    seats 0 and 1 in table order, and the button is the seat that acted first before the flop,
+    which is the acting seat when nobody has acted yet. A third seat that folded this hand, or
+    is all-in, is still a player: the table is then not read as two seats.
+    """
+    live = [i for i, chips in enumerate(obs.stacks) if chips > 0 or obs.in_hand[i]]
+    if len(obs.stacks) == 2 or len(live) != 2 or obs.seat not in live:
+        return None
+    index = {seat: k for k, seat in enumerate(live)}
+    history = tuple((st, index[seat], kind, amount) for st, seat, kind, amount in obs.history if seat in index)
+    hero = index[obs.seat]
+    return replace(
+        obs,
+        seat=hero,
+        stacks=tuple(obs.stacks[i] for i in live),
+        bets=tuple(obs.bets[i] for i in live),
+        in_hand=tuple(obs.in_hand[i] for i in live),
+        button=next((seat for st, seat, _kind, _amount in history if st == 0), hero),
+        n_in_hand=sum(obs.in_hand[i] for i in live),
+        history=history,
+    )
 
 
 class OpponentModel:
@@ -354,7 +384,10 @@ class HeadsUpAgent(MicroAgent):
     # ------------------------------------------------------------------
     def act(self, obs: Observation) -> Action:
         if len(obs.stacks) != 2:
-            return self._act_table(obs)
+            two = None if obs.payouts else last_two_view(obs)
+            if two is None:
+                return self._act_table(obs)
+            obs = two  # the last two seats of a larger table play a heads-up hand
         t0 = time.perf_counter_ns()
         self.decisions += 1
         obs = callable_view(obs)
@@ -424,7 +457,8 @@ class HeadsUpAgent(MicroAgent):
         entered = any(st == 0 and kind in (_CALL, _RAISE) for st, _s, kind, _a in obs.history)
         first_in = obs.to_call > 0 and not entered
         if len(obs.stacks) == 2:
-            first_in = first_in and obs.bet == obs.small_blind
+            # microholdem's engine counts an ante in the bet; Chipzen leaves it out.
+            first_in = first_in and obs.bet in (obs.small_blind, obs.small_blind + obs.ante)
         bb = obs.big_blind
         return first_in and obs.can_raise and SHORT_OPEN_MIN_BB * bb < obs.effective_stack <= PUSHFOLD_MAX_BB * bb
 

@@ -10,7 +10,8 @@ by microholdem's engine at 2 to 6 seats, including short stacks and all-ins.
 The agent is `microholdem.headsup.HeadsUpAgent`: at two-seat tables it keeps a model of the opponent,
 fed from the actions in every `round_result` and from the cards shown at showdown, and at larger
 tables it plays as `MicroAgent` with the four changes described under
-[six seats](#the-big-blinds-price-raises-that-answer-raises-and-six-seats).
+[six seats](#the-big-blinds-price-raises-that-answer-raises-and-six-seats), until two seats are
+left, which it plays as a two-seat table.
 
 ## Match format and what the first version got wrong
 
@@ -226,8 +227,9 @@ python arena.py --a bot.py --pool --matches 1000
 
 ## The big blind's price, raises that answer raises, and six seats
 
-Six changes made after `31a39a3`, each from megaholdem2's 37 heads-up matches and 13 six-handed
-tables up to the end of Season 18. `MicroAgent` is unchanged; all six are in `HeadsUpAgent`.
+Seven changes made after `31a39a3`, from megaholdem2's 37 heads-up matches and 13 six-handed
+tables up to the end of Season 18. `MicroAgent` is unchanged; they are in `HeadsUpAgent`, and the
+last is also in the bot's feed of finished hands to the opponent model.
 
 **The big blind above 20 big blinds.** `MicroAgent` re-raises its best 12% of hands and calls the
 next 43% whatever the raise costs. megaholdem2 folded 52% of its big blinds to raises of 2.2 big
@@ -353,6 +355,38 @@ more than on this table.
 
 megaholdem2's own re-shoves over small opens were left alone: 13 of them at 20 big blinds or fewer
 won 9 pots uncontested and lost 0.3 big blinds in all.
+
+**Two seats left at a larger table.** A busted seat keeps its chair, so the last two players of a
+six-seat table still sit at six seats, and `HeadsUpAgent` played them by the rules for a full
+table: no opponent model, no reading of bets, the big blind's fixed calling range. In the replays
+of two final tables that got that far (84 hands) the small blind acted first before the flop in
+every hand and the big blind first after it, as at a two-seat table. `last_two_view` now reads
+such a table as two seats, numbered 0 and 1 in table order with the button on the seat that acts
+first before the flop, and the bot feeds those hands to the opponent model. A third seat that has
+chips, has folded or is all-in keeps the table a full one, and so does a payout structure. The
+short open at two seats also looked for a small blind's bet of exactly the small blind; it now
+accepts the ante on top, which microholdem's engine counts in the bet and Chipzen does not.
+
+megaholdem2 has not played such a hand: its 13 tables stopped with three or four seats still
+holding chips, or after it had busted, so none of its 855 six-handed hands had two seats left. The
+change matters when a table is played to the end.
+
+Measured in the arena with every message rewritten to seats 2 and 4 of six, stacks of 0 in the
+other four and the dealer reported on a dead seat (a one-off wrapper, not in this repository), as
+big blinds per 100 hands against the twelve pool opponents over 240 sessions:
+
+| At that table | Against the pool | Against this version at a two-seat table |
+|---|---:|---:|
+| megaholdem2's code (`31a39a3`) | 67.5 | -79.6 ± 1.8 |
+| this version without the change | 71.9 | -75.2 ± 1.8 |
+| this version | 147.1 | 0.0 ± 0.0 |
+
+The last row is exact, opponent by opponent: seated at six seats with two left, the bot plays
+every one of 57,600 hands against each opponent as it does at a two-seat table. In freezeouts at
+that table this version won 58.0% of 2,000 against megaholdem2's code (95% CI 55.8 to 60.1) and
+59.5% (57.3 to 61.6) against itself without the change. Those freezeouts start with 100 big blinds
+each; the end of a real table starts shorter and uneven, and the opponent model starts at its
+priors on the first hand with two seats left.
 
 Reproduce the first and last columns of the heads-up table with the recipe above, taking
 `headsup.py` and `bot.py` from `31a39a3` in place of `d6afb2b`. The middle column came from a
