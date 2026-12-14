@@ -99,7 +99,7 @@ it is why the agent's result is reported as points and table wins rather than as
 ```bash
 git clone https://github.com/ryankkhalil19/microholdem && cd microholdem
 python -m pip install -e ".[dev]"          # builds the C++ extension (needs a C++17 compiler)
-pytest -q                                   # 97 tests, about 10 s, includes the exhaustive 7-card census
+pytest -q                                   # 121 tests, about 10 s, includes the exhaustive 7-card census
 ruff check src tests && mypy               # lint and strict type check (package and tests)
 python -m microholdem.bench --out bench    # full benchmark, about 15 s
 python -m microholdem.simulate sng --tables 100 --lineup micro,granite,blitz,sponge,oracle,jammer,scatter,passenger
@@ -165,14 +165,20 @@ and an ICM risk premium on stack-committing calls.
 
 ### Heads-up agent
 
-`headsup.HeadsUpAgent` extends the agent for two-seat tables and defers to it at larger ones. It keeps
+`headsup.HeadsUpAgent` extends the agent for two-seat tables. At larger ones it plays as the agent does, with
+four changes when no payout structure is given: a stack of 10 to 20 big blinds opens small first in instead
+of only shoving or folding, a re-raise at that depth is answered on the price of playing for the stack or
+of the call, a shove over a raise and a re-raise is called against a tighter range, and the river
+strategy's raises with less than half the equity are decided on the price instead. At two seats it keeps
 `OpponentModel`, eleven smoothed frequencies of the seat across the table (opens, limps, re-raises, shoves,
 folds to a shove, postflop bets, raises and folds) and a count of how strong its shown bets and raises were,
 updated once per finished hand. Pot odds are taken on the chips the agent
 can actually win (`callable_view` caps a covering shove at the callable part). A re-raise is answered by
 price: the re-raiser gets the top slice of hands matching how often it has re-raised, and the agent continues
 when equity times a position discount covers the pot odds; a call that would leave a third of the stack it
-began the hand with in the pot becomes a shove or a fold. First in from the small blind with more than 10 and
+began the hand with in the pot becomes a shove or a fold. In the big blind above 20 big blinds, a raise is
+called on the same terms against the share of hands the opponent has opened, so a small raise is folded to far
+less often than a large one. First in from the small blind with more than 10 and
 at most 20 big blinds, it shoves the hands the push/fold tables shove and opens the rest of its range to two
 big blinds, where the parent agent folds them. With 20 big blinds or fewer, a small open is
 answered by expected chips: folding, calling and shoving are each valued, the shove against how often the
@@ -181,7 +187,9 @@ each shove the opponent answers (the parent agent shoves every hand in that spot
 opponent can hold is weighted by its actions this hand: the hands are ordered by what they make on each
 street's board, a bet keeps the best of them and scales the rest by the bluffing rate implied by how often
 that seat bets, a check does the reverse, and a call of the agent's bet removes the hands that would have
-folded. The agent's equity against those weighted hands, with the cards still to come, is compared with the
+folded. Hands that tie are split at those lines, and hands outside the range read from the preflop line keep
+a small weight, so each further raise narrows the range and a strong hand played slowly before the flop stays
+possible. The agent's equity against those weighted hands, with the cards still to come, is compared with the
 pot odds, so a draw keeps its chance to improve; value bets and bluffs are chosen from how often the opponent
 has folded. When a hand is shown at showdown, each bet and raise it made is counted by where the hand stood
 in the range, and those counts move what the next bet is taken to contain. It is the agent behind the Chipzen integration,

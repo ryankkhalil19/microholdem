@@ -1,7 +1,8 @@
 """microholdem as a Chipzen bot.
 
 A ``chipzen.Bot`` that plays No-Limit Hold'em with :class:`microholdem.headsup.HeadsUpAgent`, which
-adapts to the opponent at two-seat tables and plays as ``MicroAgent`` at larger ones. Each
+adapts to the opponent at two-seat tables and plays ``MicroAgent``'s rules, four of them changed, at
+larger ones. Each
 ``turn_request`` is rebuilt into the ``Observation`` microholdem's own engine would give the acting
 seat: per-seat stacks and street bets, who is still in the hand, the blinds and the action history
 are all replayed from the hand's ``action_history`` (Chipzen POKER-GAME-STATE-PROTOCOL sections 3.3
